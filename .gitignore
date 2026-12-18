@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env
+.venv/
+venv/
+data/raw/pdfs/*.pdf
+data/processed/
+.pytest_cache/
