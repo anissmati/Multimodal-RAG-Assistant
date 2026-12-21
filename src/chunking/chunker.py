@@ -160,15 +160,75 @@ def _build_base_chunk_metadata(
     }
 
 
+def _merge_small_chunks(
+    chunks: list[dict[str, Any]],
+    min_chars: int = 250,
+    max_chars: int = 1400,
+    start_index: int = 0,
+) -> list[dict[str, Any]]:
+    """Merge tiny chunks on the same page/source when combined size stays within max_chars."""
+    if not chunks:
+        return []
+
+    merged: list[dict[str, Any]] = []
+
+    for chunk in chunks:
+        c_text = chunk["text"].strip()
+        c_meta = chunk["metadata"]
+
+        # Tables always stay as their own chunks
+        if c_meta.get("chunk_type") == "table":
+            merged.append(chunk)
+            continue
+
+        if merged:
+            prev = merged[-1]
+            prev_meta = prev["metadata"]
+            same_page = (
+                prev_meta.get("source_id") == c_meta.get("source_id")
+                and prev_meta.get("page_number") == c_meta.get("page_number")
+                and prev_meta.get("chunk_type") != "table"
+            )
+            # Merge when either side is tiny: a small chunk after a big one, or a
+            # small leftover before the next substantial chunk.
+            prev_is_small = len(prev["text"].strip()) < min_chars
+            curr_is_small = len(c_text) < min_chars
+            combined_len = len(prev["text"]) + 2 + len(c_text)
+            if same_page and (curr_is_small or prev_is_small) and combined_len <= max_chars:
+                prev["text"] = f"{prev['text']}\n\n{c_text}".strip()
+                existing_ids = {img.get("image_id") for img in prev_meta.get("images", [])}
+                for img in c_meta.get("images", []):
+                    if img.get("image_id") not in existing_ids:
+                        prev_meta.setdefault("images", []).append(img)
+                        existing_ids.add(img.get("image_id"))
+                prev_meta["image_count"] = len(prev_meta.get("images", []))
+                # The larger contributor decides which section the merged chunk belongs to
+                if len(c_text) > len(prev["text"]) - 2 - len(c_text) and c_meta.get("section_heading"):
+                    prev_meta["section_heading"] = c_meta["section_heading"]
+                continue
+
+        merged.append(chunk)
+
+    # Re-index chunk_index and chunk_id cleanly after merging
+    for idx, item in enumerate(merged):
+        source_stem = Path(item["metadata"].get("source_id", "doc")).stem
+        page_num = int(item["metadata"].get("page_number") or 0)
+        item["metadata"]["chunk_index"] = start_index + idx
+        item["metadata"]["chunk_id"] = f"{source_stem}_p{page_num:03d}_c{start_index + idx:03d}"
+
+    return merged
+
+
 def chunk_page_record(
     page: dict[str, Any],
-    max_chars: int = 1200,
+    max_chars: int = 1400,
     overlap_chars: int = 180,
+    min_chunk_chars: int = 250,
     start_chunk_index: int = 0,
 ) -> list[dict[str, Any]]:
     """
     Convert a single structured page record into structure-aware chunks,
-    keeping Markdown tables intact and preserving page/file/image metadata.
+    avoiding unnecessary splits on short/noisy heading lines and merging tiny fragments.
     """
     page_text = (page.get("text") or "").strip()
     page_meta = page.get("metadata") or {}
@@ -210,13 +270,25 @@ def chunk_page_record(
         b_text = block["text"]
 
         if b_type == "heading":
-            flush_prose_buffer()
             heading_match = _HEADING_RE.match(b_text)
-            current_heading = heading_match.group(2).strip() if heading_match else b_text
-            prose_buffer.append(b_text)
+            clean_heading = heading_match.group(2).strip() if heading_match else b_text
+
+            # Only start a new section buffer when the heading looks like a real
+            # section title and the current buffer already has substantial prose.
+            current_buffer_len = sum(len(x) for x in prose_buffer)
+            if len(clean_heading) >= 4 and current_buffer_len >= min_chunk_chars:
+                flush_prose_buffer()
+
+            if len(clean_heading) >= 4:
+                current_heading = clean_heading
+
+            # Keep short/fragment "##" lines as plain text rather than standalone headings
+            if len(clean_heading) < 4:
+                prose_buffer.append(clean_heading)
+            else:
+                prose_buffer.append(b_text)
 
         elif b_type == "table":
-            # Flush preceding prose so the table becomes its own cohesive chunk
             flush_prose_buffer()
             chunks.append(
                 ChunkRecord(
@@ -232,14 +304,18 @@ def chunk_page_record(
             next_index += 1
 
         else:
-            # Check if adding this paragraph would exceed max_chars
             candidate = "\n\n".join(prose_buffer + [b_text]).strip()
             if prose_buffer and len(candidate) > max_chars:
                 flush_prose_buffer()
             prose_buffer.append(b_text)
 
     flush_prose_buffer()
-    return chunks
+    return _merge_small_chunks(
+        chunks,
+        min_chars=min_chunk_chars,
+        max_chars=max_chars,
+        start_index=start_chunk_index,
+    )
 
 
 def chunk_pages(

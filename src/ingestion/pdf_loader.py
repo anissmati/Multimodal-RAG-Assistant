@@ -36,21 +36,20 @@ class ExtractedPage:
         }
 
 
-def _detect_tables_in_markdown(markdown_text: str) -> bool:
-    lines = [line.strip() for line in markdown_text.splitlines() if line.strip()]
-    for idx in range(len(lines) - 1):
-        if "|" in lines[idx] and set(lines[idx + 1].replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-            if "-" in lines[idx + 1]:
-                return True
-    return False
-
-
 def _extract_first_heading(markdown_text: str) -> str | None:
     for line in markdown_text.splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
             return stripped.lstrip("#").strip() or None
     return None
+
+
+def _page_has_tables(page: fitz.Page) -> bool:
+    """Detect tables on a page using PyMuPDF's native table finder."""
+    try:
+        return len(page.find_tables().tables) > 0
+    except Exception:
+        return False
 
 
 def _ocr_image_bytes(image_bytes: bytes) -> str:
@@ -209,7 +208,7 @@ def extract_pdf_markdown_pages(
                     "total_pages": total_pages,
                     "loader": "pymupdf",
                     "is_empty": len(final_text) == 0,
-                    "has_tables": _detect_tables_in_markdown(final_text),
+                    "has_tables": _page_has_tables(page),
                     "section_heading": _extract_first_heading(final_text),
                     "used_ocr": used_ocr,
                     "images": saved_images,
