@@ -5,4 +5,5 @@ __pycache__/
 venv/
 data/raw/pdfs/*.pdf
 data/processed/
+data/chroma_db/
 .pytest_cache/
